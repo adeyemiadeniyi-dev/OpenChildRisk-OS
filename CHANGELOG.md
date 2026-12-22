@@ -9,6 +9,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### District assessment evidence
+
+- Withhold unsupported compound scores and recommendations, distinguish observed zeros from missing inputs and report incomplete command runs with a nonzero exit code.
+- Record component coverage separately from uncalibrated confidence. A new migration permits unknown results and removes the previous automatic full coverage and confidence defaults. Existing rows are preserved.
+
 ### Maps
 
 - Use the standard OpenStreetMap tile endpoint and send the site origin for map tiles on both dashboards and the pilot map. Other staging requests retain their existing referrer policy.

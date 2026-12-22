@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use Illuminate\Console\Command;
 use App\Services\RiskScoringService;
 use App\Models\District;
+use App\Models\DistrictRiskAssessment;
 use Carbon\Carbon;
 use Illuminate\Support\Str;
 
@@ -27,7 +28,12 @@ class AssessDistrictRisks extends Command
             ? Carbon::parse($this->option('date'))
             : Carbon::today();
         
-        $daysAnalyzed = (int) $this->option('days');
+        $daysAnalyzed = filter_var($this->option('days'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($daysAnalyzed === false) {
+            $this->error('Days must be a positive integer.');
+
+            return self::INVALID;
+        }
         $force = $this->option('force');
 
         $this->info("📅 Assessment Date: {$assessmentDate->format('Y-m-d')}");
@@ -60,8 +66,10 @@ class AssessDistrictRisks extends Command
         $bar = $this->output->createProgressBar($districts->count());
         $bar->setFormat(' %current%/%max% [%bar%] %percent:3s%% %message%');
 
+        $critical = [];
         $results = [
             'assessed' => 0,
+            'insufficient' => 0,
             'skipped' => 0,
             'critical' => 0,
             'high' => 0,
@@ -76,12 +84,18 @@ class AssessDistrictRisks extends Command
             try {
                 // Check if assessment already exists
                 if (!$force) {
-                    $existing = \App\Models\DistrictRiskAssessment::where('district_id', $district->id)
-                        ->where('assessment_date', $assessmentDate)
+                    $existing = DistrictRiskAssessment::where('district_id', $district->id)
+                        ->whereDate('assessment_date', $assessmentDate->toDateString())
                         ->first();
 
                     if ($existing) {
-                        $results['skipped']++;
+                        if ($existing->risk_level === null) {
+                            $results['insufficient']++;
+                            $this->newLine();
+                            $this->warn("{$district->name}: {$existing->explanation} (existing, use --force to retry)");
+                        } else {
+                            $results['skipped']++;
+                        }
                         $bar->advance();
                         continue;
                     }
@@ -90,15 +104,24 @@ class AssessDistrictRisks extends Command
                 // Calculate assessment
                 $assessment = $scoringService->assessDistrict($district, $assessmentDate, $daysAnalyzed);
 
-                $results['assessed']++;
-                $results[$assessment->risk_level]++;
+                if ($assessment->risk_level === null) {
+                    $results['insufficient']++;
+                    $this->newLine();
+                    $this->warn("{$district->name}: {$assessment->explanation}");
+                } else {
+                    $results['assessed']++;
+                    $results[$assessment->risk_level]++;
+                    if ($assessment->risk_level === 'critical') {
+                        $critical[] = [$district->name, $assessment->composite_score];
+                    }
+                }
 
                 $bar->advance();
 
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $results['errors']++;
                 $this->newLine();
-                $this->error("  ❌ Error assessing {$district->name}: {$e->getMessage()}");
+                $this->error("Error assessing {$district->name} (".get_class($e).").");
                 $bar->advance();
             }
         }
@@ -111,6 +134,7 @@ class AssessDistrictRisks extends Command
         $this->info('📊 ASSESSMENT SUMMARY');
         $this->line('═══════════════════════════════════════════════════════════');
         $this->line("Districts Assessed:  {$results['assessed']}");
+        $this->line("Insufficient evidence: {$results['insufficient']}");
         $this->line("Skipped (existing):  {$results['skipped']}");
         
         if ($results['errors'] > 0) {
@@ -124,25 +148,18 @@ class AssessDistrictRisks extends Command
         $this->line("  🟡 Medium:    {$results['medium']}");
         $this->line("  🟢 Low:       {$results['low']}");
 
-        // Show critical districts if any
-        if ($results['critical'] > 0) {
-            $this->newLine();
-            $this->warn('⚠️  CRITICAL DISTRICTS REQUIRING IMMEDIATE ATTENTION:');
-            
-            $critical = \App\Models\DistrictRiskAssessment::with('district')
-                ->whereIn('district_id', District::query()->operational()->select('id'))
-                ->where('assessment_date', $assessmentDate)
-                ->where('risk_level', 'critical')
-                ->get();
-
-            foreach ($critical as $assessment) {
-                $this->line("  • {$assessment->district->name} (Score: {$assessment->composite_score}/10)");
-            }
+        foreach ($critical as [$name, $score]) {
+            $this->warn("Critical: {$name} (Score: {$score}/10)");
         }
 
-        $this->newLine();
-        $this->info('✅ Risk assessment complete!');
+        if ($results['errors'] || $results['insufficient']) {
+            $this->warn('Assessment incomplete. Review errors and missing evidence.');
 
-        return 0;
+            return self::FAILURE;
+        }
+
+        $this->info('Risk assessment complete!');
+
+        return self::SUCCESS;
     }
 }

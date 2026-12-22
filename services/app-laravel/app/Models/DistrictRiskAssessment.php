@@ -123,6 +123,10 @@ class DistrictRiskAssessment extends Model
      */
     public function getRiskSummaryAttribute(): string
     {
+        if ($this->risk_level === null || $this->composite_score === null) {
+            return 'Insufficient evidence';
+        }
+
         $level = strtoupper($this->risk_level);
         $score = number_format($this->composite_score, 1);
         

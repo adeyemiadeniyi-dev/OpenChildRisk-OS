@@ -58,7 +58,10 @@ class RiskScoringService
         $district = District::query()->operational()->find($district->getKey())
             ?? throw new \DomainException('This district is ineligible for operational processing.');
 
-        $assessmentDate = $assessmentDate ?? Carbon::today();
+        if ($daysAnalyzed < 1) {
+            throw new \InvalidArgumentException('The analysis window must be positive.');
+        }
+        $assessmentDate = ($assessmentDate ?? Carbon::today())->copy()->startOfDay();
 
         Log::info("Calculating risk assessment for {$district->name}", [
             'district_id' => $district->id,
@@ -69,7 +72,7 @@ class RiskScoringService
         $climateScore = $this->calculateClimateScore($district, $assessmentDate, $daysAnalyzed);
         $conflictScore = $this->calculateConflictScore($district, $assessmentDate, $daysAnalyzed);
         $vulnerabilityScore = $this->calculateVulnerabilityScore($district);
-        $accessScore = $this->calculateAccessScore($district);
+        $accessScore = $this->calculateAccessScore($district, $assessmentDate);
 
         // Calculate composite
         $composite = $this->calculateCompositeScore([
@@ -79,21 +82,14 @@ class RiskScoringService
             'access' => $accessScore['score'],
         ]);
 
-        // Determine risk level
-        $riskLevel = $this->determineRiskLevel($composite['score']);
-
-        // Generate explanation
-        $explanation = $this->generateExplanation(
-            $district,
-            $climateScore,
-            $conflictScore,
-            $vulnerabilityScore,
-            $accessScore,
-            $composite
-        );
-
-        // Determine recommendation level
-        $recommendationLevel = $this->determineRecommendationLevel($composite['score'], $accessScore['score']);
+        $supported = $composite['score'] !== null;
+        $riskLevel = $supported ? $this->determineRiskLevel($composite['score']) : null;
+        $explanation = $supported
+            ? $this->generateExplanation($district, $climateScore, $conflictScore, $vulnerabilityScore, $accessScore, $composite)
+            : 'Insufficient evidence. Missing or invalid components: '.implode(', ', $composite['missing']).'.';
+        $recommendationLevel = $supported
+            ? $this->determineRecommendationLevel($composite['score'], $accessScore['score'])
+            : null;
 
         // Create or update assessment
         $assessment = DistrictRiskAssessment::updateOrCreate(
@@ -118,9 +114,11 @@ class RiskScoringService
                 'primary_drivers' => $composite['drivers'],
                 'explanation' => $explanation,
                 'recommendation_level' => $recommendationLevel,
-                'recommended_interventions' => $this->recommendInterventions($composite, $vulnerabilityScore, $climateScore),
-                'population_at_risk' => $district->population ?? 0,
-                'calculation_method' => 'v1.0',
+                'recommended_interventions' => $supported
+                    ? $this->recommendInterventions($composite, $vulnerabilityScore, $climateScore)
+                    : null,
+                'population_at_risk' => $supported ? $district->population : null,
+                'calculation_method' => 'v1.0-evidence1',
                 'scoring_weights' => self::DEFAULT_WEIGHTS,
                 'data_sources' => $composite['sources'],
                 'data_completeness' => $composite['completeness'],
@@ -154,15 +152,12 @@ class RiskScoringService
             ->get();
 
         if ($observations->isEmpty()) {
-            return [
-                'score' => 0.0,
-                'factors' => [
-                    'rainfall_anomaly_pct' => 0,
-                    'days_analyzed' => $days,
-                    'data_available' => false,
-                    'message' => 'No climate data available for this period',
-                ],
-            ];
+            return $this->unavailable('No rainfall observations');
+        }
+        foreach ($observations as $observation) {
+            if (!$this->validNumber($observation->getRawOriginal('rainfall_mm'))) {
+                return $this->unavailable('Missing or invalid rainfall');
+            }
         }
 
         // Calculate total rainfall for period
@@ -315,15 +310,13 @@ class RiskScoringService
             ->get();
 
         if ($recentEvents->isEmpty()) {
-            return [
-                'score' => 0.0,
-                'factors' => [
-                    'event_count' => 0,
-                    'days_analyzed' => $days,
-                    'data_available' => false,
-                    'message' => 'No conflict events in this period',
-                ],
-            ];
+            return $this->unavailable('No events and no verified reporting coverage');
+        }
+        foreach ($recentEvents as $event) {
+            if (!$this->validNumber($event->getRawOriginal('severity_score'), 10)
+                || !$this->validNumber($event->getRawOriginal('source_confidence'), 1)) {
+                return $this->unavailable('Missing or invalid event severity or source confidence');
+            }
         }
 
         // Weight events by signal type
@@ -371,9 +364,10 @@ class RiskScoringService
         }
 
         // Average weighted score, scaled to 0-10
-        $conflictScore = $totalWeight > 0
-            ? ($totalWeightedScore / $totalWeight) * 10
-            : 0;
+        if ($totalWeight <= 0) {
+            return $this->unavailable('No event with positive temporal weight');
+        }
+        $conflictScore = ($totalWeightedScore / $totalWeight) * 10;
 
         return [
             'score' => min(10.0, round($conflictScore, 2)),
@@ -394,18 +388,34 @@ class RiskScoringService
      */
     protected function calculateVulnerabilityScore(District $district): array
     {
-        $score = 0.0;
+        $inputs = $district->getAttributes();
+        $invalid = [];
+        foreach (['wash_coverage' => 1, 'sanitation_coverage' => 1, 'population' => null, 'area_sq_km' => null] as $field => $max) {
+            $value = $inputs[$field] ?? null;
+            if (!$this->validNumber($value, $max)
+                || ($field === 'area_sq_km' && (float) $value <= 0)
+                || ($field === 'population' && (float) $value !== floor((float) $value))) {
+                $invalid[] = $field;
+            }
+        }
+        if ($invalid) {
+            return $this->unavailable('Missing or invalid: '.implode(', ', $invalid));
+        }
 
-        $washCoverage = $district->wash_coverage ?? 0;
+        $score = 0.0;
+        $washCoverage = $district->wash_coverage;
         $washScore = 10 - ($washCoverage * 10);
         $score += $washScore * 0.4;
 
-        $sanitationCoverage = $district->sanitation_coverage ?? 0;
+        $sanitationCoverage = $district->sanitation_coverage;
         $sanitationScore = 10 - ($sanitationCoverage * 10);
         $score += $sanitationScore * 0.3;
 
-        $population = $district->population ?? 0;
-        $area = $district->area_sq_km ?? 1;
+        $population = $district->population;
+        $area = $district->area_sq_km;
+        if ((float) $area <= 0) {
+            return $this->unavailable('Area must be positive at stored precision');
+        }
         $density = $population / $area;
         $densityScore = min($density / 50, 10);
         $score += $densityScore * 0.3;
@@ -424,22 +434,18 @@ class RiskScoringService
     /**
      * Calculate access score (operational feasibility)
      */
-    protected function calculateAccessScore(District $district): array
+    protected function calculateAccessScore(District $district, Carbon $date): array
     {
         $constraint = DB::table('district_access_constraints')
             ->where('district_id', $district->id)
-            ->where('assessed_at', '>=', now()->subDays(90))
+            ->where('assessed_at', '>=', $date->copy()->subDays(90))
+            ->where('assessed_at', '<', $date->copy()->addDay())
+            ->where('assessed_at', '<=', now())
             ->orderBy('assessed_at', 'desc')
             ->first();
 
         if (!$constraint) {
-            return [
-                'score' => 0.0,
-                'factors' => [
-                    'access_level' => 'full',
-                    'assessment_available' => false,
-                ],
-            ];
+            return $this->unavailable('No current access assessment');
         }
 
         $accessLevelScores = [
@@ -449,7 +455,12 @@ class RiskScoringService
             'no_access' => 10,
         ];
 
-        $score = $accessLevelScores[$constraint->access_level] ?? 0;
+        if (!isset($accessLevelScores[$constraint->access_level])
+            || !in_array($constraint->road_access, [true, false, 1, 0, '1', '0'], true)
+            || !in_array($constraint->humanitarian_access, [true, false, 1, 0, '1', '0'], true)) {
+            return $this->unavailable('Missing or invalid access fields');
+        }
+        $score = $accessLevelScores[$constraint->access_level];
 
         if (!$constraint->road_access) $score += 2;
         if (!$constraint->humanitarian_access) $score += 3;
@@ -465,43 +476,39 @@ class RiskScoringService
         ];
     }
 
-    /**
-     * Calculate weighted composite score
-     */
+    private function validNumber(mixed $value, ?float $max = null): bool
+    {
+        return is_numeric($value) && is_finite((float) $value)
+            && $value >= 0 && ($max === null || $value <= $max);
+    }
+
+    private function unavailable(string $reason): array
+    {
+        return ['score' => null, 'factors' => ['data_available' => false, 'message' => $reason]];
+    }
+
     protected function calculateCompositeScore(array $componentScores): array
     {
-        $weights = self::DEFAULT_WEIGHTS;
-        $score = 0.0;
-        $dataSources = [];
-        $dataPresent = [];
-
-        foreach ($componentScores as $component => $value) {
-            if ($value !== null) {
-                $score += $value * $weights[$component];
-                $dataPresent[$component] = true;
-                $dataSources[] = $component;
-            } else {
-                $dataPresent[$component] = false;
+        $weighted = [];
+        foreach (self::DEFAULT_WEIGHTS as $component => $weight) {
+            $value = $componentScores[$component] ?? null;
+            if ($this->validNumber($value, 10)) {
+                $weighted[$component] = $value * $weight;
             }
         }
 
-        $completeness = count(array_filter($dataPresent)) / count($dataPresent);
-
-        $weightedScores = [];
-        foreach ($componentScores as $component => $value) {
-            if ($value !== null) {
-                $weightedScores[$component] = $value * $weights[$component];
-            }
-        }
-        arsort($weightedScores);
-        $drivers = array_keys(array_slice($weightedScores, 0, 3));
+        $sources = array_keys($weighted);
+        $missing = array_values(array_diff(array_keys(self::DEFAULT_WEIGHTS), $sources));
+        $score = $missing ? null : round(array_sum($weighted), 2);
+        arsort($weighted);
 
         return [
-            'score' => round($score, 2),
-            'confidence' => $completeness,
-            'drivers' => $drivers,
-            'sources' => $dataSources,
-            'completeness' => $completeness,
+            'score' => $score,
+            'confidence' => null, // No calibrated confidence estimator exists.
+            'drivers' => $missing ? [] : array_slice(array_keys($weighted), 0, 3),
+            'sources' => $sources,
+            'missing' => $missing,
+            'completeness' => count($sources) / count(self::DEFAULT_WEIGHTS),
         ];
     }
 
